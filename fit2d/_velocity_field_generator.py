@@ -1,10 +1,14 @@
 from missingpy import KNNImputer
 import numpy as np
-from scipy.interpolate import interp1d
+from scipy.interpolate import interp1d, UnivariateSpline
 from typing import Sequence
 
 from ._galaxy import RingModel
 from ._helpers import create_blurred_mask
+from scipy.optimize import newton # root finder
+from scipy import interpolate # for B-spline fitting
+import time
+import sympy as sp
 
 
 def _filter_indices(x, y, xdim, ydim):
@@ -13,49 +17,227 @@ def _filter_indices(x, y, xdim, ydim):
     mask = x_mask * y_mask
     return mask
 
+def root_solve(r_cen, x, y, x_center, y_center, ti, ci, ki, tpa, cpa, kpa, kpc_per_pixel):
+    inc_r = interpolate.BSpline(ti,ci,ki)(r_cen * kpc_per_pixel)
+    pa_r = interpolate.BSpline(tpa,cpa,kpa)(r_cen * kpc_per_pixel)
+
+    val = np.sqrt(
+        np.cos(pa_r) **2 * ((y - y_center)**2 + (x - x_center)**2 / np.cos(inc_r)**2 )
+        + np.sin(pa_r) **2 * ((x - x_center)**2 + (y - y_center)**2 / np.cos(inc_r)**2 )
+        + np.sin(2 * pa_r) * np.tan(inc_r) **2 * (x - x_center) * (y - y_center)) - r_cen
+    return val
 
 def create_2d_velocity_field(
+        galaxy,
         radii: Sequence[float],
-        v_rot: Sequence[float], 
-        i,
-        pa, 
+        v_rot: Sequence[float],
+        #i: Sequence[float],
+        #pa: Sequence[float],
+        k_i: int,
+        k_pa: int,
+        nknots_i: int,
+        nknots_pa: int,
+        model,
+        bin_edges,
+        radii_to_interpolate: Sequence[float],
         v_sys,
-        x_dim, 
-        y_dim, 
-        x_center, 
-        y_center, 
+        x_dim,
+        y_dim,
+        #x_center,
+        #y_center,
+        params,
         kpc_per_pixel: float,
         r_min_kpc: float=0.,
         r_max_kpc: float=None,
 ):
+    # when I timed each piece below, the entire function took about 0.8 seconds (lnlike took about 1 second)
+
+    ############ 0.001 seconds
     v_interp_func = interp1d(radii, v_rot, bounds_error=False, fill_value=np.nan)
     r_max_kpc = r_max_kpc or np.max(radii)
-    flattened_x_y_pairs = np.array(np.meshgrid(np.arange(x_dim), np.arange(y_dim))).T.reshape(-1, 2).T
-    x, y = flattened_x_y_pairs[0], flattened_x_y_pairs[1]
+    # flattened_x_y_pairs = np.array(np.meshgrid(np.arange(x_dim), np.arange(y_dim))).T.reshape(-1, 2).T
+    # x, y = flattened_x_y_pairs[0], flattened_x_y_pairs[1]
+    x_y_pairs = np.array(np.meshgrid(np.arange(0, x_dim, 10), np.arange(0, y_dim, 10))).T.reshape(-1, 2).T
+    x, y = x_y_pairs[0], x_y_pairs[1]
 
-    r_cen = np.sqrt(
-        np.cos(pa) **2 * ((y - y_center)**2 + (x - x_center)**2 / np.cos(i)**2 )
-        + np.sin(pa) **2 * ((x - x_center)**2 + (y - y_center)**2 / np.cos(i)**2 )
-        + np.sin(2 * pa) * np.tan(i) **2 * (x - x_center) * (y - y_center)
+    # Defining an array for the pixel center (same shape as x,y)
+    #x_center = (np.full((1024,1024),512)).flatten()
+    #y_center = (np.full((1024,1024),512)).flatten()
+    x_center = np.full_like(x, x_dim/2)
+    y_center = np.full_like(y, y_dim/2)
+
+    # Constant struct param values given in notebook
+    inc_const = np.radians(67)
+    pa_const = np.radians(40)
+    ########################
+
+    ############ 0.001 seconds
+    # Initial guesses for rcen vals based off const inc and pa
+    rcs = np.sqrt(
+    np.cos(pa_const) **2 * ((y - y_center)**2 + (x - x_center)**2 / np.cos(inc_const)**2 )
+    + np.sin(pa_const) **2 * ((x - x_center)**2 + (y - y_center)**2 / np.cos(inc_const)**2 )
+    + np.sin(2 * pa_const) * np.tan(inc_const) **2 * (x - x_center) * (y - y_center))
+    ########################
+
+    ############ 0.0009 seconds
+    # rmax in units of pixels (change to unitless)
+    rmax_kpc = np.max(radii_to_interpolate)
+    intl_knots_i = list(np.linspace(0, rmax_kpc/kpc_per_pixel, nknots_i))
+    intl_knots_pa = list(np.linspace(0, r_max_kpc/kpc_per_pixel, nknots_pa))
+
+    # Open uniform B-splines need 2k end knots
+    t_i = [intl_knots_i[0]]*k_i + intl_knots_i + [intl_knots_i[-1]]*k_i
+    t_pa = [intl_knots_pa[0]]*k_pa + intl_knots_pa + [intl_knots_pa[-1]]*k_pa
+
+    n_i, n_pa = len(t_i) - k_i - 1, len(t_pa) - k_pa - 1
+    # B-spline parameters defined in notebook
+    c_i = params[-(n_i + n_pa): -n_pa]
+    c_pa = np.array(params[-n_pa:])
+    ########################
+
+    ############ 0.03 seconds
+    f = interpolate.interp2d(
+    np.arange(0, x_dim, 10),
+    np.arange(0, y_dim, 10),
+    newton(root_solve, rcs, args=(x, y, x_center, y_center, t_i, c_i, k_i, t_pa, c_pa, k_pa, kpc_per_pixel,), maxiter = 50),
+    kind = 'linear'
     )
-    cos_theta = ( (y - y_center) * np.cos(pa) - (x - x_center) * np.sin(pa) ) / r_cen
+    ########################
 
+    # change params to ci, cpa, etc.
+    #roots = newton(root_solve, rcs, args=(x, y, x_center, y_center, t_i, c_i, k_i, t_pa, c_pa, k_pa, kpc_per_pixel,), maxiter = 50)
+    #r_cen = roots
+
+    ############ about 0.1 seconds
+    #r_cen = rcs # rcen with const inc and pa chosen by us
+    r_cen = f(np.arange(x_dim), np.arange(y_dim)).flatten()
+    ########################
+
+    ############ almost 0.2 seconds
+    inc_r = interpolate.BSpline(t_i,c_i,k_i)(r_cen * kpc_per_pixel)
+    pa_r = interpolate.BSpline(t_pa,c_pa,k_pa)(r_cen * kpc_per_pixel)
+    ########################
+
+    ############ 0.05 seconds (used to be 0.2 seconds)
+    # The arrays need to be flattened like before
+    #flattened_x_y_pairs = np.array(np.meshgrid(np.arange(x_dim), np.arange(y_dim))).T.reshape(-1, 2).T
+    #x, y = flattened_x_y_pairs[0], flattened_x_y_pairs[1]
+    xrange = np.arange(x_dim)
+    x = np.repeat(xrange, y_dim)
+    y = np.tile(xrange, x_dim)
+
+    x_center, y_center = np.full_like(x, x_dim/2), np.full_like(y, y_dim/2)
+    ########################
+
+    ######## Rohit's asymm drift #########
+
+    #Asymmetric Drift Correction: sigma_D^2 = -R*sigma^2 d/dR(ln(Sigma_HI*sigma^2))
+    #Convert Bins in Log-Log space
+    #st = time.process_time()
+    sigma = galaxy.observed_2d_dispersion.flatten()
+    SigmaHI = galaxy.observed_2d_intensity_field.flatten()
+
+    interpolate_x=[]
+    interpolate_y=[]
+    sigma_bin = []
+    sigma_bin_err = []
+    SigmaHI_bin = []
+    SigmaHI_bin_err = []
+    S_bin = []
+    r=[]
+    #S_bin_err = []
+
+    bins = np.linspace(0,np.max(r_cen*kpc_per_pixel),30)
+    #change bin size --> create new list of bins (don't have to use bin_edges)
+    #test error size of approximation based on bin size
+    for i in range(len(bins)-1):
+    	bin_mask = (r_cen >= bins[i]/kpc_per_pixel) & (r_cen <= bins[i+1]/kpc_per_pixel)
+    	ring = sigma[bin_mask]**2*SigmaHI[bin_mask]
+    	sigma_ring = np.nanmean(sigma[bin_mask])
+    	sigma_err = np.nanstd(sigma[bin_mask])
+    	SigmaHI_ring = np.nanmean(SigmaHI[bin_mask])
+    	SigmaHI_err = np.nanstd(SigmaHI[bin_mask])
+    	sigma_bin.append(sigma_ring)
+    	sigma_bin_err.append(sigma_err)
+    	SigmaHI_bin.append(SigmaHI_ring)
+    	SigmaHI_bin_err.append(SigmaHI_err)
+    	S_bin.append(SigmaHI_ring*sigma_ring**2)
+    	r.append((bins[i]+bins[i+1])/2)
+
+    	#print('mean for ring:',np.log(np.nanmean(ring)))
+    	if not np.isnan(np.nanmean(ring)):
+	    	interpolate_y.append(np.log(sigma_ring**2*SigmaHI_ring))
+	    	interpolate_x.append((bins[i]+bins[i+1])/2)
+
+    #print(interpolate_x,interpolate_y)
+    spline = UnivariateSpline(interpolate_x,interpolate_y,k=2,s=1)
+    ddR = spline.derivative(n=1)
+    r_cen_kpc = r_cen*kpc_per_pixel
+    asym_drift = -(sigma)**2*ddR(r_cen_kpc)*(r_cen_kpc)
+    #print(np.shape(asym_drift)[0])
+    #if np.shape(asym_drift)[0] != 262144:
+    #	print(f'AD: {np.shape(asym_drift)}')
+    #drift_map = np.zeros(shape=(y_dim, x_dim))
+    #drift_map[y_new, x_new] = asym_drift
+
+
+    ######################
+    # SAVING DATA TO NPY #
+    ######################
+    with open('interp_x.npy','wb') as f:
+    	np.save(f,interpolate_x)
+    with open('interp_y.npy','wb') as f:
+    	np.save(f,interpolate_y)
+    with open('drift_map.npy','wb') as f:
+    	np.save(f,asym_drift)
+    ddr_save = ddR(r_cen*kpc_per_pixel)
+    with open('ddR.npy','wb') as f:
+    	np.save(f,ddr_save)
+    with open('spline.npy','wb') as f:
+    	np.save(f,spline(r_cen*kpc_per_pixel))
+    with open('r_cen.npy','wb') as f:
+    	np.save(f,r_cen*kpc_per_pixel)
+    with open('sigma.npy','wb') as f:
+    	np.save(f,sigma)
+    with open('SigmaHI.npy','wb') as f:
+    	np.save(f,SigmaHI)
+    with open('sigma_bin.npy','wb') as f:
+    	np.save(f,sigma_bin)
+    with open('sigma_bin_err.npy','wb') as f:
+    	np.save(f,sigma_bin_err)
+    with open('SigmaHI_bin.npy','wb') as f:
+    	np.save(f,SigmaHI_bin)
+    with open('SigmaHI_bin_err.npy','wb') as f:
+    	np.save(f,SigmaHI_bin_err)
+    with open('r_bin.npy','wb') as f:
+    	np.save(f,r)
+    with open('S_bin.npy','wb') as f:
+    	np.save(f,S_bin)
+    ###########################################
+
+    ############ 0.3 seconds
+    # Anna's code - don't touch
+    # 0.08 seconds
+    cos_theta = ( (y - y_center) * np.cos(pa_r) - (x - x_center) * np.sin(pa_r) ) / r_cen
+    # 0.08 seconds
     v_rot_interp = v_interp_func(r_cen * kpc_per_pixel)
-    v_los_flattened = v_rot_interp * np.sin(i) * cos_theta + v_sys
+    v_los_flattened = v_rot_interp * np.sin(inc_r) * cos_theta + v_sys
 
-    x = np.round(x).astype(int) 
-    y = np.round(y).astype(int)
-
-    radius_pix_min, radius_pix_max = r_min_kpc / kpc_per_pixel, r_max_kpc / kpc_per_pixel
-    r_mask = (r_cen >= radius_pix_min) & (r_cen <= radius_pix_max)
-    x = x[r_mask]
-    y = y[r_mask]
+    # 0.1 seconds
+    # could natural bounds on c params be whatever combination gives rcen values larger than 10,000 kpc (bin_edges[-1])?
+    r_mask = (r_cen >= 0) & (r_cen <= bin_edges[-1]/kpc_per_pixel)
     v_los_flattened = v_los_flattened[r_mask]
+    x_new = x[r_mask]
+    y_new = y[r_mask]
+
 
     # switched indices order and rotation to match FITS file array data
     v_field = np.zeros(shape=(y_dim, x_dim))
-    v_field[:] = np.nan
-    v_field[y, x] = v_los_flattened
+    v_field[y_new, x_new] = v_los_flattened
+    v_field = np.nan_to_num(v_field)
+    #######################
+
+
     return v_field
 
 

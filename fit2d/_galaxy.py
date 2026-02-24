@@ -1,6 +1,6 @@
 from astropy.io import fits
 from dataclasses import dataclass
-from missingpy import KNNImputer
+from sklearn.impute import KNNImputer
 import numpy as np
 from scipy.interpolate import interp1d
 from typing import Tuple, Sequence
@@ -16,6 +16,7 @@ from ._helpers import (
 from skimage import color, data, restoration # added by stepen for deconvolution
 from scipy.signal import fftconvolve as fftconv # faster convolution package - FastFourierTransform
 
+import time
 
 
 
@@ -27,6 +28,10 @@ class Galaxy:
     observed_2d_intensity_field_fits_file: str # added by Stephen
     deg_per_pixel: float
     v_systemic: float
+    k_i: int
+    k_pa: int
+    nki: int
+    nkpa: int
     gas_radii: Sequence[float] = None
     gas_velocities: Sequence[float] = None
     stellar_radii: Sequence[float] = None
@@ -34,6 +39,7 @@ class Galaxy:
     age: float = None
     observed_2d_dispersion_fits_file: str = None
     min_dispersion: float = 0.01
+
 
     """
     name: galaxy name
@@ -147,9 +153,9 @@ class RingModel:
 
 
     def update_structural_parameters(self, inc=None, pos_angle=None):
-        if inc:
+        if inc and type(inc) is float:
             self.interp_ring_parameters["inc"] = Constant(inc)
-        if pos_angle:
+        if pos_angle and type(pos_angle) is float:
             self.interp_ring_parameters["pos_ang"] = Constant(pos_angle)
 
 

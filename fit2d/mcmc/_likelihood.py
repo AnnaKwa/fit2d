@@ -127,6 +127,7 @@ def lnlike(
     Returns:
         [type]: [description]
     """
+    st = time.process_time() # start time
     ring_model_copy = copy.deepcopy(ring_model)
     if v_err_2d is None and v_err_const is None:
         raise ValueError(
@@ -137,6 +138,7 @@ def lnlike(
             "Only provide one of v_err_const (float) or "
             "v_err_2d (ndarray) to lnlike; you provided both.")
     params = np.array(params)
+
     if fit_structural_params:
         if "sin_inc" in fit_structural_params:
             sin_inc = params[fit_structural_params["sin_inc"]]
@@ -149,58 +151,56 @@ def lnlike(
                 "Either 'sin_inc' or 'inc' must be provided as a structural parameter "
                 "to be fit."
             )
-        pos_angle = params[fit_structural_params["pos_angle"]]
-        ring_model_copy.update_structural_parameters(inc=inc, pos_angle=pos_angle)
     r_m, v_m = model.generate_1d_rotation_curve(params, **rotation_curve_func_kwargs)
 
     mask = galaxy.observed_2d_vel_field/galaxy.observed_2d_vel_field # added by Stephen
 
     # todo: allow non-constant inc / pa to be provided
-    temp_inc = ring_model_copy.interp_ring_parameters["inc"](r_m[1])
-    temp_pa = ring_model_copy.interp_ring_parameters["pos_ang"](r_m[1])
+    #temp_inc = ring_model_copy.interp_ring_parameters["inc"](r_m[1])
+    #temp_pa = ring_model_copy.interp_ring_parameters["pos_ang"](r_m[1])
     temp_xc = ring_model_copy.interp_ring_parameters["x_center"](r_m[1])
     temp_yc = ring_model_copy.interp_ring_parameters["y_center"](r_m[1])
 
+    # Making masked arrays to speed up ring solver
+    #x_center = (np.full((galaxy.image_xdim,galaxy.image_ydim),galaxy.image_xdim/2)*mask).T.flatten()
+    #y_center = (np.full((galaxy.image_xdim,galaxy.image_ydim),galaxy.image_ydim/2)*mask).T.flatten()
+
     vlos_2d_model = create_2d_velocity_field(
+        galaxy,
         radii=r_m,
         v_rot=v_m,
-        i=temp_inc,
-        pa=temp_pa,
+        #i=params[-6:-3],
+        #pa=params[-3:],
+        k_i = galaxy.k_i,
+        k_pa = galaxy.k_pa,
+        nknots_i = galaxy.nki,
+        nknots_pa = galaxy.nkpa,
+        model = Model,
+        bin_edges=model.bin_edges,
+        radii_to_interpolate = rotation_curve_func_kwargs["radii_to_interpolate"],
         v_sys=galaxy.v_systemic,
         x_dim=galaxy.image_xdim,
         y_dim=galaxy.image_ydim,
-        x_center=galaxy.image_xdim/2,   # patched for now to avoid bugs from different image size in ring param file
-        y_center=galaxy.image_ydim/2,
+        #x_center=galaxy.image_xdim/2,   # patched for now to avoid bugs from different image size in ring param file
+        #y_center=galaxy.image_ydim/2,
+        #x_center = x_center,
+        #y_center = y_center,
+        params = params,
         kpc_per_pixel=galaxy.kpc_per_pixel,
         r_min_kpc=np.min(r_m),
         r_max_kpc=np.max(r_m),
     )
 
-    """
-    vlos_2d_model = create_2d_velocity_field(
-        radii=r_m,
-        v_rot=v_m,
-        ring_model=ring_model_copy,
-        kpc_per_pixel=galaxy.kpc_per_pixel,
-        v_systemic=galaxy.v_systemic,
-        image_xdim=galaxy.image_xdim,
-        image_ydim=galaxy.image_ydim,
-        n_interp_r=n_interp_r,
-        n_interp_theta=n_interp_theta,
-        mask_sigma=mask_sigma,
-    )
-    """
     if fill_nan_value:
         vlos_2d_model = np.nan_to_num(vlos_2d_model, nan=fill_nan_value)
 
-    vlos_2d_model = vlos_2d_model*mask #added by stephen
-
     # added by Stephen - convolution step
+    #st = time.process_time() # start time
+    #vlos_2d_model = np.nan_to_num(vlos_2d_model, nan = galaxy.v_systemic)
     V = galaxy.H1_map*vlos_2d_model # intensity-weighted velocity field
-    V = np.nan_to_num(V, nan = 1e-9)
     m1 = fftconv(V, galaxy.kernel, mode = 'same') # m1
     vlos_2d_model = m1/galaxy.m0 # w = m1/m0
-
+    vlos_2d_model *= mask #added by stephen
     chisq = chisq_2d(
         vlos_2d_model=vlos_2d_model,
         vlos_2d_obs=galaxy.observed_2d_vel_field,

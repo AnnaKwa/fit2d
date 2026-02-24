@@ -2,6 +2,7 @@ import numpy as np
 from typing import Sequence, Tuple, Mapping
 
 from ._likelihood import lnlike
+import random
 
 # for using emcee, neet to generate starting positions
 
@@ -9,16 +10,38 @@ from ._likelihood import lnlike
 def piecewise_start_points(
         nwalkers: int,
         bounds: Sequence[Tuple[float, float]],
-        random_seed: int = 1234,
+        k_i: int,
+        nki: int,
+        k_pa: int,
+        nkpa: int,
+        radii_to_interpolate: Sequence[float],
+        kpc_per_pixel: float,
+        random_seed: int = 1234
 ) -> np.ndarray:
     start_points=[]
     nbins = len(bounds)
     np.random.seed(random_seed)
+    # needed for n_i (clean up later)
+    r_max_kpc = np.max(radii_to_interpolate)
+    intl_knots_i = list(np.linspace(0, r_max_kpc / kpc_per_pixel, nki))
+    t_i = [intl_knots_i[0]]*k_i + intl_knots_i + [intl_knots_i[-1]]*k_i
+    n_i = len(t_i) - k_i - 1 # order of B-spline
+    # needed for n_pa (clean up later)
+    intl_knots_pa = list(np.linspace(0, r_max_kpc / kpc_per_pixel, nkpa))
+    t_pa = [intl_knots_pa[0]]*k_pa + intl_knots_pa + [intl_knots_pa[-1]]*k_pa
+    n_pa = len(t_pa) - k_pa - 1 # order of B-spline
+
     for walker in range(nwalkers):
         start_pos = []
-        for bin in range(nbins):
-            start_pos.append(
-                np.random.random()*(bounds[bin][1] - bounds[bin][0]) + bounds[bin][0])
+        # treating last 2 bounds separately (lists)
+        for bin in range(nbins - (n_i+ n_pa)):
+            start_pos.append(np.random.random()*(bounds[bin][1] - bounds[bin][0]) + bounds[bin][0])
+        # bounds for bspline coeff params (lists)
+        for i in range(n_i):
+            start_pos.append(random.uniform(bounds[-(n_i+n_pa)+i][0],bounds[-(n_i+n_pa)+i][-1]))
+        for i in range(n_pa):
+            start_pos.append(random.uniform(bounds[-(n_pa)+i][0],bounds[-(n_pa)+i][-1]))
+
         start_points.append(start_pos)
     return np.array(start_points)
 
